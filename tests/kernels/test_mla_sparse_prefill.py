@@ -751,6 +751,41 @@ def test_native_fused_selector_edges(native_provider, width):
         assert torch.equal(a[key], value), key
 
 
+@torch.inference_mode()
+def test_native_dsv4_fused_selector_edges(native_provider, monkeypatch):
+    if torch.cuda.get_device_properties(0).gcnArchName.split(':')[0] != 'gfx938':
+        pytest.skip('DSV4 fused selector mask requires gfx938')
+    monkeypatch.setenv('HCU_MLA_PREFILL_ZERO_COPY', '1')
+    a = inputs(rows=2304, heads=64, width=384, kv_rows=700, device='cuda')
+    a['topk_length'][:4] = a['topk_length'].new_tensor([0, 383, 384, 391])
+    before = {k: v.clone() for k, v in a.items() if isinstance(v, torch.Tensor) and k != 'output'}
+    expected = reference(dict(a, q=a['q'][:4], indices=a['indices'][:4], topk_length=a['topk_length'][:4]))
+    mask = kernel._mask_prefill_selectors
+    captured = []
+
+    class TraceMask:
+        def __getitem__(self, grid):
+            def launch(indices, lengths, prepared, *args, **kwargs):
+                mask[grid](indices, lengths, prepared, *args, **kwargs)
+                # The native provider may sort its selectors in place.
+                captured.append((lengths.clone(), prepared[:, 0].clone()))
+            return launch
+
+    monkeypatch.setattr(kernel, '_mask_prefill_selectors', TraceMask())
+    with kernel.zero_copy_output_scope(a['output'], dsv4_direct=True):
+        assert kernel.try_prefill(**a, provider=native_provider)
+    assert captured, 'expected the 384-column Triton mask to run'
+    lengths, selectors = map(torch.cat, zip(*captured))
+    bounded = before['topk_length'].clamp(0, 384)
+    assert torch.equal(lengths, bounded)
+    active = torch.arange(384, device='cuda') < bounded[:, None]
+    assert torch.equal(selectors, torch.where(active, before['indices'], -1))
+    assert torch.count_nonzero(a['output'][0]) == 0
+    assert_numerics(a['output'][:4], expected)
+    for key, value in before.items():
+        assert torch.equal(a[key], value), key
+
+
 def test_native_graph_fresh_inputs(native_provider):
     a = inputs(17, 8, device='cuda')
     for _ in range(3):
